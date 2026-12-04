@@ -216,3 +216,21 @@ func TestCompositeFutureCancel(t *testing.T) {
 	assert.Equal(t, nil, err)
 	assert.Equal(t, 1, len(outputs))
 }
+
+func TestCompositeFutureDoneClosesOnContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	future, _ := NewCompositeFuture[string](ctx)
+
+	done1 := future.Done(1)
+	done2 := future.Done(2)
+
+	cancel()
+
+	for _, done := range []<-chan struct{}{done1, done2} {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("Done did not close when the context was canceled")
+		}
+	}
+}

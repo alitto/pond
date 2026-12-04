@@ -44,6 +44,15 @@ func NewCompositeFuture[V any](ctx context.Context) (*CompositeFuture[V], Compos
 		resolutions: make([]compositeResolution[V], 0),
 	}
 
+	if ctx.Done() != nil {
+		go func() {
+			<-childCtx.Done()
+			future.mutex.Lock()
+			defer future.mutex.Unlock()
+			future.notifyListeners()
+		}()
+	}
+
 	return future, future.resolve
 }
 
@@ -66,16 +75,6 @@ func (f *CompositeFuture[V]) Done(count int) <-chan struct{} {
 		count: count,
 		ch:    ch,
 	})
-
-	go func() {
-		select {
-		case <-f.ctx.Done():
-			f.mutex.Lock()
-			defer f.mutex.Unlock()
-			f.notifyListeners()
-		case <-ch:
-		}
-	}()
 
 	return ch
 }
