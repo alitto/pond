@@ -44,6 +44,15 @@ func NewCompositeFuture[V any](ctx context.Context) (*CompositeFuture[V], Compos
 		resolutions: make([]compositeResolution[V], 0),
 	}
 
+	if ctx.Done() != nil {
+		go func() {
+			<-childCtx.Done()
+			future.mutex.Lock()
+			defer future.mutex.Unlock()
+			future.notifyListeners()
+		}()
+	}
+
 	return future, future.resolve
 }
 
