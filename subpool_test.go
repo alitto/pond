@@ -519,3 +519,81 @@ func TestSubpoolRecoversAfterGoexit(t *testing.T) {
 		})
 	}
 }
+
+func TestSubpoolWithFullNonBlockingParent(t *testing.T) {
+	parent := NewPool(1, WithQueueSize(1), WithNonBlocking(true))
+
+	// Occupy the parent's only worker and fill its queue
+	release := make(chan struct{})
+	parent.Submit(func() { <-release })
+	parent.Submit(func() { <-release })
+
+	subpool := parent.NewSubpool(1)
+
+	task, ok := subpool.TrySubmit(func() {})
+	assert.Equal(t, false, ok)
+	assert.Equal(t, ErrQueueFull, task.Wait())
+
+	err := subpool.Go(func() {})
+	assert.Equal(t, ErrQueueFull, err)
+
+	// The rejected tasks must not hold a worker slot
+	assert.Equal(t, int64(0), subpool.RunningWorkers())
+	assert.Equal(t, uint64(0), subpool.WaitingTasks())
+	assert.Equal(t, uint64(2), subpool.SubmittedTasks())
+	assert.Equal(t, uint64(2), subpool.DroppedTasks())
+
+	close(release)
+
+	done := make(chan struct{})
+	go func() {
+		subpool.StopAndWait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("subpool.StopAndWait did not return")
+	}
+
+	parent.StopAndWait()
+}
+
+func TestSubpoolSubmitWhileParentIsStopping(t *testing.T) {
+	parent := NewPool(1)
+	subpool := parent.NewSubpool(1)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	parent.Submit(func() {
+		close(started)
+		<-release
+	})
+	<-started
+
+	// The parent stops accepting tasks right away, but its context is only
+	// canceled once its running task completes, so the subpool is not stopped yet.
+	parentStopped := parent.Stop()
+	for !parent.Stopped() {
+		runtime.Gosched()
+	}
+	assert.Equal(t, false, subpool.Stopped())
+
+	task := subpool.Submit(func() {})
+	assert.Equal(t, ErrPoolStopped, task.Wait())
+	assert.Equal(t, int64(0), subpool.RunningWorkers())
+
+	close(release)
+	parentStopped.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		subpool.StopAndWait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("subpool.StopAndWait did not return")
+	}
+}
