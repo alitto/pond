@@ -199,7 +199,9 @@ func (p *pool) Resize(maxConcurrency int) {
 
 	// Launch the new workers
 	for i := 0; i < newWorkers; i++ {
-		p.launchWorker(nil)
+		if err := p.launchWorker(nil); err != nil {
+			p.releaseWorkerSlot(nil)
+		}
 	}
 }
 
@@ -289,7 +291,9 @@ func (p *pool) subpoolWorker(task any) func() (output any, err error) {
 			if !exitedNormally {
 				p.updateMetrics(fmt.Errorf("worker exited abnormally: %w", err))
 				if nextTask, readErr := p.readTask(); readErr == nil {
-					p.launchWorker(nextTask)
+					if launchErr := p.launchWorker(nextTask); launchErr != nil {
+						p.releaseWorkerSlot(nextTask)
+					}
 				}
 			}
 		}()
@@ -449,7 +453,8 @@ func (p *pool) trySubmit(task any) error {
 	p.workerCount.Add(1)
 	p.workerWaitGroup.Add(1)
 
-	if queueEnabled && tasksLen > 0 {
+	queued := queueEnabled && tasksLen > 0
+	if queued {
 		// Push the task at the back of the queue
 		p.tasks.Write(task)
 
@@ -459,7 +464,16 @@ func (p *pool) trySubmit(task any) error {
 
 	p.mutex.Unlock()
 
-	p.launchWorker(task)
+	if err := p.launchWorker(task); err != nil {
+		if queued {
+			// The submitted task is already in the queue, so it has been accepted.
+			// Put back the task that could not be launched instead of losing it.
+			p.releaseWorkerSlot(task)
+			return nil
+		}
+		p.releaseWorkerSlot(nil)
+		return err
+	}
 
 	// Notify a submit waiter there is room in the queue for a new task
 	p.notifySubmitWaiter()
@@ -467,15 +481,35 @@ func (p *pool) trySubmit(task any) error {
 	return nil
 }
 
-func (p *pool) launchWorker(task any) {
+// launchWorker starts a worker in a slot already reserved in workerCount and workerWaitGroup.
+// A subpool's worker runs in the parent pool, which can refuse it, e.g. when the parent
+// is non-blocking and its queue is full, or when it has been stopped. The caller must then
+// give the slot back with releaseWorkerSlot.
+func (p *pool) launchWorker(task any) error {
 	if p.parent == nil {
 		// Launch a new worker to execute the task
 		go p.worker(task)
-	} else {
-		// Submit task to the parent pool wrapped in a function that will
-		// submit the next task to the parent pool when it completes (subpool worker)
-		p.parent.submit(p.subpoolWorker(task), p.nonBlocking)
+		return nil
 	}
+
+	// Submit task to the parent pool wrapped in a function that will
+	// submit the next task to the parent pool when it completes (subpool worker)
+	return p.parent.submit(p.subpoolWorker(task), p.nonBlocking)
+}
+
+// releaseWorkerSlot gives back a worker slot whose worker could not be launched.
+// If task is not nil, it is the task that worker was given; it is put back in the queue.
+func (p *pool) releaseWorkerSlot(task any) {
+	p.mutex.Lock()
+	if task != nil {
+		p.tasks.Write(task)
+	}
+	p.workerCount.Add(-1)
+	p.workerWaitGroup.Done()
+	p.mutex.Unlock()
+
+	// Notify a submit waiter there is room for a new task
+	p.notifySubmitWaiter()
 }
 
 func (p *pool) readTask() (task any, err error) {
