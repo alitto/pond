@@ -23,25 +23,30 @@ func (e *compositeErrorResolution) Error() string {
 }
 
 type waitListener struct {
-	count int
-	ch    chan struct{}
+	count  int
+	ch     chan struct{}
+	isDone bool
 }
 
 type CompositeFuture[V any] struct {
-	ctx         context.Context
-	cancel      context.CancelCauseFunc
-	resolutions []compositeResolution[V]
-	mutex       sync.Mutex
-	listeners   []waitListener
+	ctx             context.Context
+	cancel          context.CancelCauseFunc
+	resolutions     []compositeResolution[V]
+	mutex           sync.Mutex
+	listeners       []waitListener
+	hasParentCancel bool
+	doneListeners   int
+	watchStop       chan struct{}
 }
 
 func NewCompositeFuture[V any](ctx context.Context) (*CompositeFuture[V], CompositeFutureResolver[V]) {
 	childCtx, cancel := context.WithCancelCause(ctx)
 
 	future := &CompositeFuture[V]{
-		ctx:         childCtx,
-		cancel:      cancel,
-		resolutions: make([]compositeResolution[V], 0),
+		ctx:             childCtx,
+		cancel:          cancel,
+		resolutions:     make([]compositeResolution[V], 0),
+		hasParentCancel: ctx.Done() != nil,
 	}
 
 	return future, future.resolve
@@ -63,11 +68,36 @@ func (f *CompositeFuture[V]) Done(count int) <-chan struct{} {
 
 	// Register a listener
 	f.listeners = append(f.listeners, waitListener{
-		count: count,
-		ch:    ch,
+		count:  count,
+		ch:     ch,
+		isDone: true,
 	})
+	f.doneListeners++
+	f.startContextWatcher()
 
 	return ch
+}
+
+func (f *CompositeFuture[V]) startContextWatcher() {
+	if !f.hasParentCancel || f.watchStop != nil {
+		return
+	}
+	stop := make(chan struct{})
+	f.watchStop = stop
+	go f.watchContext(stop)
+}
+
+func (f *CompositeFuture[V]) watchContext(stop <-chan struct{}) {
+	select {
+	case <-f.ctx.Done():
+		f.mutex.Lock()
+		if f.watchStop == stop {
+			f.watchStop = nil
+		}
+		f.notifyListeners()
+		f.mutex.Unlock()
+	case <-stop:
+	}
 }
 
 func (f *CompositeFuture[V]) Context() context.Context {
@@ -181,8 +211,16 @@ func (f *CompositeFuture[V]) notifyListeners() {
 
 		if err != nil || listener.count <= len(f.resolutions) {
 			close(listener.ch)
+			if listener.isDone {
+				f.doneListeners--
+			}
 			f.listeners = append(f.listeners[:i], f.listeners[i+1:]...)
 			i--
 		}
+	}
+
+	if f.doneListeners == 0 && f.watchStop != nil {
+		close(f.watchStop)
+		f.watchStop = nil
 	}
 }

@@ -29,7 +29,8 @@ type TaskGroup interface {
 	// If a task is running when the context is cancelled or the group is stopped, the task will be allowed to complete before returning.
 	Wait() error
 
-	// Returns a channel that is closed when all tasks in the group have completed, a task returns an error, or the group is stopped.
+	// Returns a channel that is closed when all tasks in the group have completed, a task returns an error, the group is stopped, or the group context is cancelled.
+	// When the group stops early due to an error, Stop, or context cancellation, this channel may close before running tasks finish.
 	Done() <-chan struct{}
 
 	// Stops the group and cancels all remaining tasks. Running tasks are not interrupted.
@@ -60,7 +61,8 @@ type ResultTaskGroup[O any] interface {
 	// If a task is running when the context is cancelled or the group is stopped, the task will be allowed to complete before returning.
 	Wait() ([]O, error)
 
-	// Returns a channel that is closed when all tasks in the group have completed, a task returns an error, or the group is stopped.
+	// Returns a channel that is closed when all tasks in the group have completed, a task returns an error, the group is stopped, or the group context is cancelled.
+	// When the group stops early due to an error, Stop, or context cancellation, this channel may close before running tasks finish.
 	Done() <-chan struct{}
 
 	// Stops the group and cancels all remaining tasks. Running tasks are not interrupted.
