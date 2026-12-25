@@ -183,7 +183,8 @@ func (p *pool) Resize(maxConcurrency int) {
 	p.mutex.Lock()
 
 	// Workers from an earlier limit can still be running after a shrink.
-	newWorkers := maxConcurrency - int(p.workerCount.Load())
+	availableWorkers := maxConcurrency - int(p.workerCount.Load())
+	newWorkers := availableWorkers
 	if queuedTasks := int(p.tasks.Len()); newWorkers > queuedTasks {
 		newWorkers = queuedTasks
 	}
@@ -196,6 +197,12 @@ func (p *pool) Resize(maxConcurrency int) {
 	}
 
 	p.mutex.Unlock()
+
+	if newWorkers == 0 && availableWorkers > 0 {
+		// Wake a blocked submitter when capacity increased without queued tasks (e.g. queue size 0).
+		p.notifySubmitWaiter()
+		return
+	}
 
 	// Launch the new workers
 	for i := 0; i < newWorkers; i++ {
