@@ -677,6 +677,217 @@ func TestPoolResizeWithNegativeMaxConcurrency(t *testing.T) {
 	})
 }
 
+func TestPoolResizeWithQueueSizeZeroWakesBlockedSubmitters(t *testing.T) {
+	for _, subpool := range []bool{false, true} {
+		name := "pool"
+		if subpool {
+			name = "subpool"
+		}
+		t.Run(name, func(t *testing.T) {
+			var parent, p Pool
+			if subpool {
+				parent = NewPool(4)
+				p = parent.NewSubpool(1, WithQueueSize(0))
+			} else {
+				p = NewPool(1, WithQueueSize(0))
+			}
+
+			firstStarted := make(chan struct{})
+			releaseFirst := make(chan struct{})
+			extraStarted := make(chan struct{}, 3)
+			releaseExtras := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseAll := func() {
+				releaseOnce.Do(func() {
+					close(releaseFirst)
+					close(releaseExtras)
+				})
+			}
+			t.Cleanup(func() {
+				releaseAll()
+				p.StopAndWait()
+				if parent != nil {
+					parent.StopAndWait()
+				}
+			})
+
+			firstTask := p.Submit(func() {
+				close(firstStarted)
+				<-releaseFirst
+			})
+			<-firstStarted
+
+			submitted := make(chan Task, 3)
+			for i := 0; i < 3; i++ {
+				go func() {
+					submitted <- p.Submit(func() {
+						extraStarted <- struct{}{}
+						<-releaseExtras
+					})
+				}()
+			}
+
+			// Wait until all 3 submitters have entered submit() and blocked waiting for a worker slot.
+			internalPool := p.(*pool)
+			deadline := time.Now().Add(2 * time.Second)
+			for p.SubmittedTasks() < 4 || len(internalPool.submitWaiters) > 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("timed out waiting for submitters to block")
+				}
+				runtime.Gosched()
+			}
+			time.Sleep(10 * time.Millisecond)
+
+			select {
+			case <-submitted:
+				t.Fatal("expected submitters to block while the sole worker is busy")
+			default:
+			}
+
+			// Grow max concurrency from 1 to 3: two blocked submitters must wake up immediately.
+			p.Resize(3)
+			assert.Equal(t, 3, p.MaxConcurrency())
+
+			tasks := make([]Task, 0, 3)
+			for i := 0; i < 2; i++ {
+				select {
+				case task := <-submitted:
+					tasks = append(tasks, task)
+				case <-time.After(time.Second):
+					t.Fatalf("blocked submitter %d did not wake up after Resize(3)", i+1)
+				}
+				select {
+				case <-extraStarted:
+				case <-time.After(time.Second):
+					t.Fatalf("task %d did not start after Resize(3)", i+1)
+				}
+			}
+
+			assert.Equal(t, int64(3), p.RunningWorkers())
+
+			// The 3rd blocked submitter must remain blocked while all 3 workers are busy.
+			time.Sleep(10 * time.Millisecond)
+			select {
+			case <-submitted:
+				t.Fatal("expected third submitter to remain blocked at max concurrency")
+			default:
+			}
+
+			// Grow to unlimited concurrency: the remaining blocked submitter must wake up.
+			p.Resize(0)
+			select {
+			case task := <-submitted:
+				tasks = append(tasks, task)
+			case <-time.After(time.Second):
+				t.Fatal("remaining blocked submitter did not wake up after Resize(0)")
+			}
+			select {
+			case <-extraStarted:
+			case <-time.After(time.Second):
+				t.Fatal("remaining task did not start after Resize(0)")
+			}
+
+			assert.Equal(t, int64(4), p.RunningWorkers())
+
+			releaseAll()
+
+			assert.Equal(t, nil, firstTask.Wait())
+			for _, task := range tasks {
+				assert.Equal(t, nil, task.Wait())
+			}
+
+			p.StopAndWait()
+
+			assert.Equal(t, int64(0), p.RunningWorkers())
+			assert.Equal(t, uint64(0), p.WaitingTasks())
+			assert.Equal(t, uint64(4), p.SubmittedTasks())
+			assert.Equal(t, uint64(4), p.CompletedTasks())
+			assert.Equal(t, uint64(4), p.SuccessfulTasks())
+			assert.Equal(t, uint64(0), p.FailedTasks())
+		})
+	}
+}
+
+func TestPoolResizeWithQueueSizeZeroRespectsActiveWorkers(t *testing.T) {
+	p := NewPool(3, WithQueueSize(0))
+
+	started := make(chan struct{}, 3)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	t.Cleanup(func() {
+		releaseAll()
+		p.StopAndWait()
+	})
+
+	for i := 0; i < 3; i++ {
+		p.Submit(func() {
+			started <- struct{}{}
+			<-release
+		})
+	}
+	for i := 0; i < 3; i++ {
+		<-started
+	}
+
+	// Shrink below the active worker count; a new submission must block.
+	p.Resize(1)
+
+	goErrCh := make(chan error, 1)
+	goStarted := make(chan struct{})
+	go func() {
+		goErrCh <- p.Go(func() {
+			close(goStarted)
+			<-release
+		})
+	}()
+
+	internalPool := p.(*pool)
+	deadline := time.Now().Add(2 * time.Second)
+	for p.SubmittedTasks() < 4 || len(internalPool.submitWaiters) > 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for Go submitter to block")
+		}
+		runtime.Gosched()
+	}
+	time.Sleep(10 * time.Millisecond)
+
+	// Growing while active workers (3) still exceed the new limit (2) must keep the submitter blocked.
+	p.Resize(2)
+	time.Sleep(10 * time.Millisecond)
+	select {
+	case err := <-goErrCh:
+		t.Fatalf("expected Go submitter to remain blocked while 3 workers exceed limit 2 (err=%v)", err)
+	default:
+	}
+
+	// Growing above the active worker count (4 > 3) must wake the blocked submitter immediately.
+	p.Resize(4)
+	select {
+	case err := <-goErrCh:
+		assert.Equal(t, nil, err)
+	case <-time.After(time.Second):
+		t.Fatal("blocked Go submitter did not wake up after Resize(4)")
+	}
+	select {
+	case <-goStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Go task did not start after Resize(4)")
+	}
+
+	assert.Equal(t, int64(4), p.RunningWorkers())
+
+	releaseAll()
+	p.StopAndWait()
+
+	assert.Equal(t, uint64(4), p.CompletedTasks())
+	assert.Equal(t, uint64(4), p.SuccessfulTasks())
+}
+
 func TestPoolWithQueueSizeOne(t *testing.T) {
 
 	pool := NewPool(1, WithQueueSize(1))
