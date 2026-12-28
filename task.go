@@ -72,10 +72,11 @@ func invokeTask[R any](task any, panicRecovery bool) (output R, err error) {
 	switch t := any(task).(type) {
 	case func():
 		t()
+	case func() R:
+		// Match this before func() error so ResultPool[error] keeps the result.
+		output = t()
 	case func() error:
 		err = t()
-	case func() R:
-		output = t()
 	case func() (R, error):
 		output, err = t()
 	default:

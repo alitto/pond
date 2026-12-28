@@ -25,6 +25,19 @@ func TestResultPoolSubmitAndWait(t *testing.T) {
 	assert.Equal(t, 5, output)
 }
 
+func TestResultPoolSubmitErrorAsResult(t *testing.T) {
+	pool := NewResultPool[error](1)
+	validationErr := errors.New("invalid record")
+
+	output, err := pool.Submit(func() error { return validationErr }).Wait()
+	pool.StopAndWait()
+
+	assert.Equal(t, nil, err)
+	assert.Equal(t, validationErr, output)
+	assert.Equal(t, uint64(1), pool.SuccessfulTasks())
+	assert.Equal(t, uint64(0), pool.FailedTasks())
+}
+
 func TestResultPoolSubmitTaskWithPanic(t *testing.T) {
 
 	pool := NewResultPool[int](1000)

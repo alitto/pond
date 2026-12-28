@@ -35,6 +35,26 @@ func TestResultTaskGroupWait(t *testing.T) {
 	assert.Equal(t, 4, outputs[4])
 }
 
+func TestResultTaskGroupWaitWithErrorResults(t *testing.T) {
+	pool := NewResultPool[error](1)
+	defer pool.StopAndWait()
+
+	first := errors.New("invalid first record")
+	second := errors.New("invalid second record")
+	group := pool.NewGroup()
+	group.Submit(
+		func() error { return first },
+		func() error { return second },
+	)
+
+	outputs, err := group.Wait()
+
+	assert.Equal(t, nil, err)
+	assert.Equal(t, 2, len(outputs))
+	assert.Equal(t, first, outputs[0])
+	assert.Equal(t, second, outputs[1])
+}
+
 func TestResultTaskGroupWaitWithError(t *testing.T) {
 
 	pool := NewResultPool[int](1)
